@@ -1,5 +1,17 @@
+Parameters:
+  ExternalIdParameter:
+    Type: String
+    Default: ""
+    AllowedPattern: ^$|^[\w+=,.@:/-]{2,1224}$
+    ConstraintDescription: must be the external ID from your Hotsock account's install command, or empty
+    Description: >-
+      Your Hotsock account's external ID, from your install command at
+      https://licensing.hotsock.io/install. When set, Hotsock can only assume
+      HotsockLicensingRole and HotsockSupportRole on behalf of your Hotsock
+      account.
 Conditions:
   PartitionIsUSGovCloud: !Equals [!Ref AWS::Partition, aws-us-gov]
+  HasExternalId: !Not [!Equals [!Ref ExternalIdParameter, ""]]
 Resources:
   InstallerRole:
     Type: AWS::IAM::Role
@@ -22,6 +34,10 @@ Resources:
       Tags:
         - Key: hotsock:service
           Value: Hotsock
+        # Lets the install script find this stack from the role, whichever
+        # region the stack is in.
+        - Key: hotsock:installer-permissions-stack
+          Value: !Ref AWS::StackId
   SupportRole:
     Type: AWS::IAM::Role
     Properties:
@@ -43,6 +59,12 @@ Resources:
             Condition:
               DateLessThanEquals:
                 aws:CurrentTime: "2024-01-01T00:00:00Z"
+              StringEquals:
+                !If [
+                  HasExternalId,
+                  { "sts:ExternalId": !Ref ExternalIdParameter },
+                  !Ref AWS::NoValue,
+                ]
       ManagedPolicyArns:
         - !Ref MaximumPermissionsPolicy
         - !Ref IAMPermissionsPolicy
@@ -68,6 +90,12 @@ Resources:
                   arn:aws-us-gov:iam::282774566237:root,
                   arn:aws:iam::080825576347:root,
                 ]
+            Condition:
+              !If [
+                HasExternalId,
+                { StringEquals: { "sts:ExternalId": !Ref ExternalIdParameter } },
+                !Ref AWS::NoValue,
+              ]
       PermissionsBoundary: !Ref MaximumPermissionsPolicy
       Policies:
         - PolicyName: DescribeOrganization
@@ -422,7 +450,11 @@ Resources:
 Mappings:
   MetaMap:
     Global:
-      Version: "1.0"
+      Version: "1.1"
 Outputs:
   Version:
     Value: !FindInMap [MetaMap, Global, Version]
+  ExternalId:
+    Condition: HasExternalId
+    Description: The Hotsock account external ID required to assume HotsockLicensingRole and HotsockSupportRole.
+    Value: !Ref ExternalIdParameter

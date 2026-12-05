@@ -2,9 +2,21 @@ name: Installer Permissions Template
 on:
   push:
     branches: [main]
+  pull_request: {}
 jobs:
+  test:
+    name: install.sh
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n install.sh
+      - run: test/install-test.sh
   publish:
     name: ${{ matrix.region }}
+    needs: test
+    if: github.event_name == 'push'
     strategy:
       matrix:
         include:
