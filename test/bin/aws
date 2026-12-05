@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# A stand-in for the AWS CLI, for test/install-test.sh. Its state is files in
+# $FAKE_AWS_STATE:
+#
+#   role-tag                 the HotsockInstallerRole's stack tag ("None" for a
+#                            role without one); no file means no role
+#   role-stack.REGION        the stack that owns the role, found by region
+#   status.NAME              a stack's statuses, one per describe-stacks call;
+#                            the last one repeats
+#   external-id.NAME         the stack's ExternalIdParameter
+#   plan.create.NAME         what status.NAME becomes when the stack is created
+#   plan.update.NAME         ... and when it's updated
+#   events.NAME              describe-stack-events rows, newest first
+#   failures.NAME            rows for the failed-events query
+#   assume-failures          how many create-stack calls with a role fail first
+#
+# Every call is appended to $FAKE_AWS_STATE/calls.
+set -euo pipefail
+state="$FAKE_AWS_STATE"
+printf '%s\n' "$*" >>"$state/calls"
+
+arg() { # the value after option $1
+  local want="$1"
+  shift
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "$want" ]; then
+      printf '%s' "${2:-}"
+      return 0
+    fi
+    shift
+  done
+}
+
+stack_name() { # a stack's name from its name or ID
+  case "$1" in
+    arn:*) printf '%s' "$1" | cut -d/ -f2 ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+next_status() { # pops a status, keeping the last
+  local file="$state/status.$1" first
+  first="$(head -n 1 "$file")"
+  if [ "$(wc -l <"$file")" -gt 1 ]; then
+    tail -n +2 "$file" >"$file.next" && mv "$file.next" "$file"
+  fi
+  printf '%s' "$first"
+}
+
+region="$(arg --region "$@")"
+query="$(arg --query "$@")"
+
+case "$1 ${2:-}" in
+  "--version ")
+    echo "aws-cli/2.43.2 Python/3.15.2 Linux/6.1 exe/x86_64"
+    ;;
+  "sts get-caller-identity")
+    printf '111111111111\tarn:aws:iam::111111111111:user/admin\n'
+    ;;
+  "iam get-role")
+    if [ -f "$state/role-tag" ]; then
+      cat "$state/role-tag"
+    else
+      echo "An error occurred (NoSuchEntity) when calling the GetRole operation: The role with name HotsockInstallerRole cannot be found." >&2
+      exit 254
+    fi
+    ;;
+  "ec2 describe-regions")
+    printf 'us-east-1\tus-west-2\teu-west-1\n'
+    ;;
+  "cloudformation --region")
+    shift 3
+    [ "$1" = "--output" ] && shift 2
+    name="$(stack_name "$(arg --stack-name "$@")")"
+    case "$1" in
+      describe-stack-resources)
+        if [ -f "$state/role-stack.$region" ]; then
+          cat "$state/role-stack.$region"
+        else
+          echo "An error occurred (ValidationError) when calling the DescribeStackResources operation: Stack for HotsockInstallerRole does not exist" >&2
+          exit 254
+        fi
+        ;;
+      describe-stacks)
+        if [ ! -f "$state/status.$name" ]; then
+          echo "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id $name does not exist" >&2
+          exit 254
+        fi
+        case "$query" in
+          *Parameters*)
+            external="None"
+            [ ! -f "$state/external-id.$name" ] || external="$(cat "$state/external-id.$name")"
+            printf '%s\t%s\n' "$(next_status "$name")" "$external"
+            ;;
+          *StackStatus*) printf '%s\n' "$(next_status "$name")" ;;
+          *StackId*) printf 'arn:aws:cloudformation:%s:111111111111:stack/%s/11111111-2222-3333-4444-555555555555\n' "$region" "$name" ;;
+          *Outputs*)
+            printf 'WebSocketsAwsWssUrl\twss://abc123.execute-api.%s.amazonaws.com/v1\n' "$region"
+            printf 'InstallationVersion\t1.50.0\n'
+            ;;
+        esac
+        ;;
+      create-stack)
+        if [ -n "$(arg --role-arn "$@")" ] && [ -f "$state/assume-failures" ] && [ "$(cat "$state/assume-failures")" -gt 0 ]; then
+          echo $(($(cat "$state/assume-failures") - 1)) >"$state/assume-failures"
+          echo "An error occurred (ValidationError) when calling the CreateStack operation: Role $(arg --role-arn "$@") is invalid or cannot be assumed" >&2
+          exit 254
+        fi
+        if [ -f "$state/status.$name" ]; then
+          echo "An error occurred (AlreadyExistsException) when calling the CreateStack operation: Stack [$name] already exists" >&2
+          exit 254
+        fi
+        cp "$state/plan.create.$name" "$state/status.$name"
+        case "$*" in *ExternalIdParameter*) printf '%s' "$*" | sed -E 's/.*ExternalIdParameter,ParameterValue=([^ ]+).*/\1/' >"$state/external-id.$name" ;; esac
+        printf 'arn:aws:cloudformation:%s:111111111111:stack/%s/11111111-2222-3333-4444-555555555555\n' "$region" "$name"
+        ;;
+      update-stack)
+        cp "$state/plan.update.$name" "$state/status.$name"
+        printf 'new-event\tUPDATE_COMPLETE\tLicensingRole\nold-event\tCREATE_COMPLETE\t%s\n' "$name" >"$state/events.$name"
+        printf 'arn:aws:cloudformation:%s:111111111111:stack/%s/11111111-2222-3333-4444-555555555555\n' "$region" "$name"
+        ;;
+      delete-stack)
+        rm -f "$state/status.$name"
+        ;;
+      describe-stack-events)
+        case "$query" in
+          *ends_with*) [ ! -f "$state/failures.$name" ] || cat "$state/failures.$name" ;;
+          *"StackEvents[0].EventId"*) [ ! -f "$state/events.$name" ] || head -n 1 "$state/events.$name" | cut -f1 ;;
+          *) [ ! -f "$state/events.$name" ] || cat "$state/events.$name" ;;
+        esac
+        ;;
+      *)
+        echo "fake aws: unexpected cloudformation call: $*" >&2
+        exit 2
+        ;;
+    esac
+    ;;
+  "cloudformation describe-stack-resources")
+    # The region scan passes --region after the operation.
+    if [ -f "$state/role-stack.$region" ]; then
+      cat "$state/role-stack.$region"
+    else
+      exit 254
+    fi
+    ;;
+  *)
+    echo "fake aws: unexpected call: $*" >&2
+    exit 2
+    ;;
+esac
