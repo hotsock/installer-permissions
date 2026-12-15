@@ -51,20 +51,33 @@ calls_aws() { printf '%s' "$calls" | grep -qE -- "$1" || not_ok "no AWS call mat
 never_calls_aws() { ! printf '%s' "$calls" | grep -qE -- "$1" || not_ok "unexpected AWS call matching: $1"; }
 changes_nothing() { never_calls_aws '(create|update|delete)-stack'; }
 
-start "a new AWS account gets the permissions stack, then Hotsock"
+start "a new AWS account gets the permissions stack, connects, then gets Hotsock"
+echo 2 >"$FAKE_AWS_STATE/connect-503s"
 echo 2 >"$FAKE_AWS_STATE/assume-failures"
 install
 exits 0
 prints "AWS account  111111111111"
 prints "Creating the HotsockInstallerPermissions stack in us-east-1."
+prints "Connected AWS account 111111111111 to your Hotsock account."
 prints "CREATE_COMPLETE        Licenser"
 prints "Hotsock is installed."
 prints "wss://abc123.execute-api.us-east-1.amazonaws.com/v1"
 never_prints "$TOKEN"
 calls_aws "^cloudformation --region us-east-1 --output text create-stack --stack-name HotsockInstallerPermissions --template-url https://hotsock-stack-templates-us-west-2.s3.us-west-2.amazonaws.com/installer-permissions.yml --parameters ParameterKey=ExternalIdParameter,ParameterValue=$EXTERNAL_ID --capabilities CAPABILITY_NAMED_IAM "
-calls_aws "create-stack --stack-name Hotsock --template-url https://hotsock-stack-templates-us-east-1.s3.us-east-1.amazonaws.com/hotsock-v1.x.yml --role-arn arn:aws:iam::111111111111:role/hotsock/HotsockInstallerRole --parameters ParameterKey=InstallTokenParameter,ParameterValue=$TOKEN --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND "
-# The new role wasn't assumable at first, so creating the stack was retried.
+calls_aws "create-stack --stack-name Hotsock --template-url https://hotsock-stack-templates-us-east-1.s3.us-east-1.amazonaws.com/hotsock-v1.x.yml --role-arn arn:aws:iam::111111111111:role/hotsock/HotsockInstallerRole --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND "
+never_calls_aws "InstallTokenParameter"
+# Both connecting the account and creating the stack retried while IAM propagated.
+[ "$(grep -c '/api/aws_accounts/connect ' "$FAKE_AWS_STATE/connect-calls")" -eq 3 ] || not_ok "expected 3 attempts to connect the AWS account"
 [ "$(printf '%s\n' "$calls" | grep -c 'create-stack --stack-name Hotsock ')" -eq 3 ] || not_ok "expected 3 attempts to create the Hotsock stack"
+
+start "a rejected account connection fails fast before creating the Hotsock stack"
+echo "$PERMISSIONS_ID" >"$FAKE_AWS_STATE/role-tag"
+with_permissions_stack "$EXTERNAL_ID"
+printf '{"message":"The install token has expired."}\n400' >"$FAKE_AWS_STATE/connect-error"
+install
+exits 1
+prints "Couldn't connect AWS account 111111111111: The install token has expired."
+never_calls_aws "create-stack --stack-name Hotsock"
 
 start "a permissions stack from before external IDs is updated where it lives"
 echo "None" >"$FAKE_AWS_STATE/role-tag"
@@ -177,8 +190,8 @@ install --dry-run
 exits 0
 prints "Would run: aws cloudformation --region us-east-1 create-stack --stack-name HotsockInstallerPermissions "
 prints "ParameterKey=ExternalIdParameter,ParameterValue=$EXTERNAL_ID"
+prints "Would connect AWS account 111111111111 in us-east-1 at https://licensing.hotsock.io/api/aws_accounts/connect."
 prints "Would run: aws cloudformation --region us-east-1 create-stack --stack-name Hotsock "
-prints "ParameterKey=InstallTokenParameter,ParameterValue=<install token>"
 prints "Dry run complete. Nothing was created or changed."
 never_prints "$TOKEN"
 changes_nothing

@@ -17,8 +17,9 @@
 #      Hotsock role is held to, and the roles Hotsock's licensing and support
 #      can assume, which require your external ID.
 #      https://github.com/hotsock/installer-permissions
-#   2. The Hotsock stack, created by CloudFormation as HotsockInstallerRole.
-#      The install token connects it to your Hotsock account.
+#   2. Connects this AWS account to your Hotsock account by having the
+#      licensing service verify HotsockLicensingRole with your external ID.
+#   3. The Hotsock stack, created by CloudFormation as HotsockInstallerRole.
 #
 # Hotsock gets no access to install or change anything in your account.
 
@@ -94,6 +95,7 @@ $identity"
   [ "$DRY_RUN" -eq 0 ] || say "  Dry run: nothing will be created or changed."
 
   set_up_permissions
+  connect_aws_account
   install_hotsock
 }
 
@@ -237,7 +239,7 @@ wait_for_stack() {
 }
 
 # run_or_print runs a command that changes something, or prints it on a dry
-# run. The install token is never printed.
+# run.
 run_or_print() {
   if [ "$DRY_RUN" -eq 1 ]; then
     printf '    Would run:' >&2
@@ -245,7 +247,6 @@ run_or_print() {
     for arg in "$@"; do
       case "$arg" in
         cfn) arg="aws cloudformation --region $CFN_REGION" ;;
-        *InstallTokenParameter*) arg="ParameterKey=InstallTokenParameter,ParameterValue=<install token>" ;;
       esac
       printf ' %s' "$arg" >&2
     done
@@ -342,6 +343,46 @@ add --replace-external-id to the command. Installations licensed to the other Ho
   wait_for_stack "$PERMISSIONS_STACK_ID" "Updating the installer permissions stack" || exit 1
 }
 
+# connect_aws_account links this AWS account to the Hotsock account before
+# creating the Hotsock stack. The licensing service verifies ownership by
+# assuming HotsockLicensingRole with the customer's external ID, which can
+# take a few seconds to propagate when the role was just created.
+connect_aws_account() {
+  step "Connect AWS account"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    say "    Would connect AWS account $ACCOUNT in $REGION at $SITE_URL/api/aws_accounts/connect."
+    return 0
+  fi
+
+  command -v curl >/dev/null 2>&1 || fail "curl is required to connect your AWS account."
+
+  local attempt=0 payload resp code body msg
+  payload="$(printf '{"account_id":"%s","token":"%s","region":"%s"}' "$ACCOUNT" "$TOKEN" "$REGION")"
+  while :; do
+    if ! resp="$(curl -sS -w '\n%{http_code}' -X POST \
+      -H 'Content-Type: application/json' \
+      -d "$payload" \
+      "$SITE_URL/api/aws_accounts/connect" 2>&1)"; then
+      fail "Couldn't reach $SITE_URL to connect your AWS account:
+$resp"
+    fi
+    code="$(printf '%s' "$resp" | tail -n 1)"
+    body="$(printf '%s' "$resp" | sed '$d')"
+    if [ "$code" = "200" ]; then
+      say "    Connected AWS account $ACCOUNT to your Hotsock account."
+      return 0
+    fi
+    attempt=$((attempt + 1))
+    if [ "$code" = "503" ] && [ "$attempt" -lt 12 ]; then
+      sleep 5
+      continue
+    fi
+    msg="$(printf '%s' "$body" | sed -n 's/.*"message"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    [ -n "$msg" ] || msg="HTTP $code: $body"
+    fail "Couldn't connect AWS account $ACCOUNT: $msg"
+  done
+}
+
 # create_hotsock_stack prints the new stack's ID. A role that was just
 # created can take a few seconds before CloudFormation can assume it.
 create_hotsock_stack() {
@@ -349,7 +390,6 @@ create_hotsock_stack() {
   while :; do
     if out="$(cfn create-stack --stack-name "$STACK_NAME" --template-url "$TEMPLATE_URL" \
       --role-arn "$INSTALLER_ROLE_ARN" \
-      --parameters "ParameterKey=InstallTokenParameter,ParameterValue=$TOKEN" \
       --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND \
       --tags Key=hotsock:service,Value=Hotsock --query StackId 2>&1)"; then
       printf '%s' "$out"
@@ -359,10 +399,6 @@ create_hotsock_stack() {
     if printf '%s' "$out" | grep -q 'is invalid or cannot be assumed' && [ "$attempt" -lt 12 ]; then
       sleep 5
       continue
-    fi
-    if printf '%s' "$out" | grep -q 'InstallTokenParameter'; then
-      fail "The Hotsock template at $TEMPLATE_URL is older than this installer and doesn't take an install token.
-$out"
     fi
     fail "Couldn't create the $STACK_NAME stack:
 $out"
@@ -402,7 +438,6 @@ install_hotsock() {
       if [ "$DRY_RUN" -eq 1 ]; then
         run_or_print cfn create-stack --stack-name "$STACK_NAME" \
           --template-url "$TEMPLATE_URL" --role-arn "$INSTALLER_ROLE_ARN" \
-          --parameters "ParameterKey=InstallTokenParameter,ParameterValue=$TOKEN" \
           --capabilities CAPABILITY_NAMED_IAM CAPABILITY_AUTO_EXPAND --tags Key=hotsock:service,Value=Hotsock
         say ""
         say "Dry run complete. Nothing was created or changed."

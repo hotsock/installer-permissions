@@ -15,10 +15,10 @@ curl -fsSL https://raw.githubusercontent.com/hotsock/installer-permissions/main/
   --token hst_...
 ```
 
-It creates a stack from [installer-permissions.yml](./installer-permissions.yml) the first time it runs in an AWS account, then creates the Hotsock stack with CloudFormation as `HotsockInstallerRole`. Hotsock gets no access to install or change anything in your account. Add `--dry-run` to see what it would do, or `--help` for its options.
+It creates a stack from [installer-permissions.yml](./installer-permissions.yml) the first time it runs in an AWS account, connects the AWS account to your Hotsock account (verifying `HotsockLicensingRole` with your external ID), and then creates the Hotsock stack with CloudFormation as `HotsockInstallerRole`. Hotsock gets no access to install or change anything in your account. Add `--dry-run` to see what it would do, or `--help` for its options.
 
 - `--external-id` is your Hotsock account's external ID. `HotsockLicensingRole` and `HotsockSupportRole` can only be assumed with it, so they only ever act for your Hotsock account.
-- `--token` is a short-lived install token that connects the new installation to your Hotsock account.
+- `--token` is a short-lived install token that connects this AWS account to your Hotsock account before the product stack is created.
 
 Stacks created before external IDs keep working without one. Running the install command in such an account updates the stack to require yours.
 
